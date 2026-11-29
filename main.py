@@ -1,6 +1,12 @@
 
 import os
 import logging
+from io import BytesIO
+
+from PIL import Image
+from google import genai
+from google.genai import types
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
@@ -12,106 +18,151 @@ from telegram.ext import (
 )
 
 TOKEN = os.getenv("BOT_TOKEN")
+API_KEY = os.getenv("GEMINI_API_KEY")
+MODEL = "gemini-2.5-flash-image"
 
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-WELCOME = (
-    "Привет! 🤖 Я AI Creator.\n\n"
-    "Я помогу создавать идеи для изображений, "
-    "придумывать сцены и писать сценарии.\n\n"
-    "Выбери режим ниже 👇"
-)
 
 def menu():
     keyboard = [
-        [InlineKeyboardButton("🎨 Создать изображение", callback_data="image")],
         [InlineKeyboardButton("🖼 Редактировать фото", callback_data="edit")],
-        [InlineKeyboardButton("🎬 Придумать сценарий", callback_data="story")],
-        [InlineKeyboardButton("ℹ️ Помощь", callback_data="help")],
+        [InlineKeyboardButton("🎨 Идея изображения", callback_data="image")],
+        [InlineKeyboardButton("🎬 Сценарий", callback_data="story")],
     ]
     return InlineKeyboardMarkup(keyboard)
 
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.message.reply_text(WELCOME, reply_markup=menu())
+    await update.message.reply_text(
+        "Привет! Я AI Creator 🤖\n\n"
+        "Выбери режим работы:",
+        reply_markup=menu()
+    )
+
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
-    modes = {
-        "image": (
-            "🎨 Режим создания изображения.\n\n"
-            "Опиши персонажа, одежду, позу и фон. "
-            "Я помогу составить подробный запрос для генерации."
-        ),
-        "edit": (
-            "🖼 Режим редактирования фото.\n\n"
-            "Отправь фотографию и напиши, что хочешь изменить: "
-            "фон, одежду, освещение или позу.\n"
-            "Работаем с согласованными фотографиями и взрослыми персонажами."
-        ),
-        "story": (
-            "🎬 Режим сценариев.\n\n"
-            "Опиши идею, героев и место действия. "
-            "Я помогу придумать сюжет и диалоги."
-        ),
-        "help": (
-            "ℹ️ Как пользоваться:\n"
-            "1. Выбери режим.\n"
-            "2. Отправь описание или фото.\n"
-            "3. Получи помощь с идеей и сценарием.\n\n"
-            "Для возврата в меню напиши /start."
-        ),
+    context.user_data["mode"] = query.data
+    context.user_data.pop("photo", None)
+
+    messages = {
+        "edit": "🖼 Отправь фотографию, а затем напиши, что изменить.",
+        "image": "🎨 Опиши изображение, которое хочешь создать.",
+        "story": "🎬 Опиши идею сценария.",
     }
 
-    context.user_data["mode"] = query.data
-    await query.message.reply_text(modes.get(query.data, "Выбери режим."))
+    await query.message.reply_text(messages.get(query.data, "Выбери режим."))
+
 
 async def photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.get("mode") != "edit":
         await update.message.reply_text(
-            "Сначала выбери режим «Редактировать фото» через /start."
+            "Сначала выбери «Редактировать фото» через /start."
         )
         return
 
-    await update.message.reply_text(
-        "Фото получил! 📷 Теперь напиши, какие изменения хочешь.\n\n"
-        "Пока я могу помочь составить запрос для редактора изображений."
-    )
+    try:
+        file = await update.message.photo[-1].get_file()
+        data = await file.download_as_bytearray()
+        context.user_data["photo"] = bytes(data)
+
+        await update.message.reply_text(
+            "Фото получил! 📷\n"
+            "Теперь напиши, что именно нужно изменить."
+        )
+    except Exception:
+        logger.exception("Photo download failed")
+        await update.message.reply_text("Не удалось загрузить фото. Попробуй ещё раз.")
+
+
+async def edit_photo(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: str):
+    if not API_KEY:
+        await update.message.reply_text("Не найден GEMINI_API_KEY в GitHub Secrets.")
+        return
+
+    data = context.user_data.get("photo")
+    if not data:
+        await update.message.reply_text("Сначала отправь фотографию.")
+        return
+
+    status = await update.message.reply_text("⏳ ИИ редактирует фотографию...")
+
+    try:
+        img = Image.open(BytesIO(data)).convert("RGB")
+        client = genai.Client(api_key=API_KEY)
+
+        response = client.models.generate_content(
+            model=MODEL,
+            contents=[
+                "Edit this image according to the user's instructions. "
+                "Preserve the original subject unless asked to change it. "
+                "Return the edited image.",
+                img,
+                "User instructions: " + prompt,
+            ],
+            config=types.GenerateContentConfig(
+                response_modalities=["IMAGE"]
+            ),
+        )
+
+        result = None
+        for part in response.parts:
+            if part.inline_data is not None:
+                result = part.as_image()
+                break
+
+        if result is None:
+            await status.edit_text(
+                "ИИ не вернул изображение. Попробуй другое описание."
+            )
+            return
+
+        output = BytesIO()
+        result.save(output, format="PNG")
+        output.seek(0)
+
+        await update.message.reply_photo(
+            photo=output,
+            caption="Готово! 🖼"
+        )
+
+        context.user_data.pop("photo", None)
+        await status.delete()
+
+    except Exception as error:
+        logger.exception("Image editing failed")
+        await status.edit_text(
+            "Ошибка обработки фотографии.\n"
+            f"Подробности: {str(error)[:350]}"
+        )
+
 
 async def message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mode = context.user_data.get("mode")
+    text = update.message.text
 
-    if not mode:
+    if mode == "edit":
+        await edit_photo(update, context, text)
+    elif mode == "story":
         await update.message.reply_text(
-            "Сначала выбери режим командой /start."
-        )
-        return
-
-    if mode == "story":
-        answer = (
-            "🎬 Твоя идея принята!\n\n"
-            "Чтобы сделать сценарий точнее, добавь описание героев, "
-            "места действия и желаемый финал."
+            "🎬 Идея принята! Добавь подробности о героях и событиях."
         )
     elif mode == "image":
-        answer = (
-            "🎨 Описание принято!\n\n"
-            "Для хорошего результата укажи внешность персонажа, "
-            "позу, одежду, освещение и фон."
+        await update.message.reply_text(
+            "🎨 Описание принято! Укажи фон, персонажа и стиль."
         )
     else:
-        answer = (
-            "🖼 Опиши изменения на фотографии. "
-            "Я помогу подготовить запрос для редактора."
-        )
+        await update.message.reply_text("Напиши /start и выбери режим.")
 
-    await update.message.reply_text(answer)
 
 def main():
     if not TOKEN:
-        raise RuntimeError("Не найден BOT_TOKEN в настройках GitHub.")
+        raise RuntimeError("Не найден BOT_TOKEN.")
 
     app = Application.builder().token(TOKEN).build()
 
@@ -122,5 +173,8 @@ def main():
 
     app.run_polling()
 
+
 if __name__ == "__main__":
     main()
+        
+    
